@@ -38,7 +38,7 @@ func _ready() -> void:
 	if shot != "":
 		if OS.get_environment("MONSTER_DATENBLICK") != "":
 			daten_edit.visible = true
-		await get_tree().create_timer(0.6).timeout
+		await get_tree().create_timer(float(OS.get_environment("MONSTER_WARTEN")) if OS.get_environment("MONSTER_WARTEN") != "" else 2.0).timeout
 		get_viewport().get_texture().get_image().save_png(shot)
 		get_tree().quit()
 
@@ -48,37 +48,49 @@ func _bauen() -> void:
 	bg.color = BG
 	bg.set_anchors_preset(Control.PRESET_FULL_RECT)
 	add_child(bg)
-	var rand := MarginContainer.new()
-	rand.set_anchors_preset(Control.PRESET_FULL_RECT)
-	for s in ["left", "right", "top", "bottom"]:
-		rand.add_theme_constant_override("margin_" + s, 28)
-	add_child(rand)
 	var spalten := HBoxContainer.new()
-	spalten.add_theme_constant_override("separation", 36)
-	rand.add_child(spalten)
+	spalten.set_anchors_preset(Control.PRESET_FULL_RECT)
+	spalten.add_theme_constant_override("separation", 28)
+	add_child(spalten)
 
-	var links := VBoxContainer.new()
+	# Left: the 3D stage with name and texts laid over it.
+	var links := Control.new()
 	links.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	links.size_flags_stretch_ratio = 1.15
+	links.size_flags_stretch_ratio = 1.5
 	spalten.add_child(links)
+	buehne = Zeichner.new()
+	buehne.set_anchors_preset(Control.PRESET_FULL_RECT)
+	links.add_child(buehne)
+	var oben := VBoxContainer.new()
+	oben.set_anchors_preset(Control.PRESET_TOP_WIDE)
+	oben.offset_left = 28
+	oben.offset_top = 24
+	oben.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	links.add_child(oben)
 	fehler_lbl = _label("", 16, Color("ff6b5b"))
-	links.add_child(fehler_lbl)
+	oben.add_child(fehler_lbl)
 	name_lbl = _label("", 46, TEXT)
 	name_lbl.add_theme_font_override("font", titel_font)
-	links.add_child(name_lbl)
+	oben.add_child(name_lbl)
 	klasse_lbl = _label("", 19, GLUT)
-	links.add_child(klasse_lbl)
-	buehne = Zeichner.new()
-	buehne.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	buehne.custom_minimum_size = Vector2(320, 360)
-	links.add_child(buehne)
+	oben.add_child(klasse_lbl)
 	text_lbl = _label("", 15, MATT)
+	text_lbl.set_anchors_preset(Control.PRESET_BOTTOM_WIDE)
+	text_lbl.grow_vertical = Control.GROW_DIRECTION_BEGIN
+	text_lbl.offset_left = 28
+	text_lbl.offset_bottom = -22
+	text_lbl.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	links.add_child(text_lbl)
 
+	var rechts_rand := MarginContainer.new()
+	rechts_rand.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	for s in ["right", "top", "bottom"]:
+		rechts_rand.add_theme_constant_override("margin_" + s, 28)
+	spalten.add_child(rechts_rand)
 	var scroll := ScrollContainer.new()
 	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-	spalten.add_child(scroll)
+	rechts_rand.add_child(scroll)
 	var rechts := VBoxContainer.new()
 	rechts.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	rechts.add_theme_constant_override("separation", 10)
@@ -274,6 +286,8 @@ func _label(text: String, groesse: int, farbe: Color) -> Label:
 	l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	l.add_theme_font_size_override("font_size", groesse)
 	l.add_theme_color_override("font_color", farbe)
+	l.add_theme_constant_override("outline_size", 6)
+	l.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.85))
 	return l
 
 

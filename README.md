@@ -15,12 +15,13 @@ Als Windows-Programm (.exe): in Godot „Projekt → Exportieren → Windows Des
 ## Wo steht was
 - `data/teile.json`: **der Inhalt.** Alle Teile, Zahlen, Tags, Synergien, Klassen. Hier darfst du frei ändern.
 - `scripts/daten.gd`: **die Regeln.** Liest die JSON, prüft sie und rechnet Werte, Synergien und den Namen aus.
-- `scripts/monster.gd`: **der Zeichner.** Malt jede „form“ aus einfachen Formen.
+- `scripts/monster.gd`: **die Bühne.** Eine 3D-Gruft mit Beschwörungskreis, Fackellicht und Nebel. Baut jede „form“ als 3D-Modell und animiert sie.
+- `scripts/dunkel.gdshader`: **der Filter.** Vignette, Körnung, wenige Farbstufen.
 - `scripts/main.gd`: **die Oberfläche.** Knöpfe, Balken, Texte. Zeigt nur an, was `daten.gd` ausrechnet.
 - `tools/test_daten.gd`: prüft Daten und Regeln ohne Fenster.
 
 ## Ein Teil hinzufügen
-Kopiere einen Eintrag in `data/teile.json`, gib ihm eine neue `id` und einen neuen `name`, ändere Zahlen und Tags. Die `form` muss eine sein, die der Zeichner schon kann (steht oben in `scripts/monster.gd` unter `FORMEN`). Speichern, im Programm F5 drücken. Ist etwas falsch, steht oben links in Rot, was.
+Kopiere einen Eintrag in `data/teile.json`, gib ihm eine neue `id` und einen neuen `name`, ändere Zahlen und Tags. Die `form` muss eine sein, die die Bühne schon bauen kann (steht oben in `scripts/monster.gd` unter `FORMEN`). Speichern, im Programm F5 drücken. Ist etwas falsch, steht oben links in Rot, was.
 
 ## Etappen
 1. Fleischbaukasten: Teile, Werte, Synergien als Daten ✔

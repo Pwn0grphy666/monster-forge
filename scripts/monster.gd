@@ -1,6 +1,7 @@
-extends Control
-## Draws the creature from simple shapes. Coordinates are a 320 x 360 canvas, scaled to fit.
-## Every "form" in teile.json needs a drawing here. New numbers = JSON only. New look = code here.
+extends SubViewportContainer
+## The stage: a dark crypt in 3D with the creature in a summoning circle.
+## Every "form" in teile.json needs a builder here. New numbers = JSON only. New look = code here.
+## Units: metres. y is up, the camera looks from +z. Ground is y = 0.
 
 const FORMEN := {
 	"koerper": ["kadaver", "kaefig", "glocke", "wurm"],
@@ -11,363 +12,661 @@ const FORMEN := {
 	"fluch": ["hunger", "namenlos", "asche", "spiegel"],
 }
 
-const O := Color("120b0b")       # outline
-const FL := Color("8c4a43")      # flesh
-const FLD := Color("5e2c29")     # dark flesh
-const KN := Color("d8ccb0")      # bone
-const ME := Color("8a6a35")      # bronze
-const WA := Color("e8dcc0")      # wax
-const KETTE := Color("7d7468")
-const BLUT := Color("b01e1e")
-const GLUT := Color("e2721b")
-const AUGE := Color("e9dcc8")
+# Torso as an ellipsoid (centre, radii): mutations sit on its surface.
+const LEIB := {
+	"kadaver": [Vector3(0, 1.15, 0), Vector3(0.62, 0.55, 0.55)],
+	"kaefig": [Vector3(0, 1.15, 0), Vector3(0.45, 0.55, 0.4)],
+	"glocke": [Vector3(0, 1.1, 0), Vector3(0.55, 0.5, 0.55)],
+	"wurm": [Vector3(0, 1.1, 0), Vector3(0.48, 0.6, 0.45)],
+}
+# How far the legs lift the body.
+const HUB := {"spinne": 0.12, "masse": 0.0, "stelzen": 0.55, "galgen": 0.45}
 
-var formen: Dictionary = {}       # kategorie -> form (mutationen: Array of forms)
+const FLEISCH := Color("7a3a34")
+const FLEISCH_D := Color("4a1f1c")
+const KNOCHEN := Color("cbbd9e")
+const HORN := Color("5a4c3c")
+const BRONZE := Color("8a6a35")
+const EISEN := Color("4a4644")
+const CHITIN := Color("1c1517")
+const WACHS := Color("e4d8bc")
+const AUGWEISS := Color("e9dcc8")
+const BLUT := Color("ff2a1a")
+const GLUT := Color("ff8a2a")
+const SAEURE := Color("8fe03a")
+
+var formen: Dictionary = {}
 var aura := Color(0, 0, 0, 0)
+
+var _vp: SubViewport
+var _kamera: Camera3D
+var _kreatur: Node3D
+var _kreis: Array[StandardMaterial3D] = []
+var _rimlicht: OmniLight3D
+var _fackeln: Array[OmniLight3D] = []
+var _flammen: Array = []
+var _statisch := 0
+var _anim: Array[Callable] = []
 var _t := 0.0
+var _normal: NoiseTexture2D
 var _tint := Color.WHITE
-var _basis := Transform2D()
+var _geist := false
+
+
+func _ready() -> void:
+	stretch = true
+	stretch_shrink = 2
+	texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+	var sh := ShaderMaterial.new()
+	sh.shader = load("res://scripts/dunkel.gdshader")
+	material = sh
+	_vp = SubViewport.new()
+	_vp.own_world_3d = true
+	_vp.msaa_3d = Viewport.MSAA_2X
+	add_child(_vp)
+	_normal = NoiseTexture2D.new()
+	_normal.width = 256
+	_normal.height = 256
+	_normal.seamless = true
+	_normal.as_normal_map = true
+	_normal.bump_strength = 4.0
+	var n := FastNoiseLite.new()
+	n.noise_type = FastNoiseLite.TYPE_CELLULAR
+	n.frequency = 0.04
+	n.fractal_octaves = 3
+	_normal.noise = n
+	_gruft()
+	_statisch = _flammen.size()
+	_kreatur = Node3D.new()
+	_vp.add_child(_kreatur)
 
 
 func zeige(neue_formen: Dictionary, neue_aura: Color) -> void:
 	formen = neue_formen
 	aura = neue_aura
-	queue_redraw()
+	if _kreatur == null:
+		return
+	for c in _kreatur.get_children():
+		c.queue_free()
+	_anim.clear()
+	_flammen.resize(_statisch)
+	var a := aura if aura.a > 0.0 else Color("8a1a12")
+	_rimlicht.light_color = a
+	for m in _kreis:
+		m.emission = a
+	var fluch: String = formen.get("fluch", "")
+	if fluch == "spiegel":
+		_tint = Color(0.5, 0.06, 0.06, 0.45)
+		_geist = true
+		var schatten := _baue(0.9)
+		schatten.position = Vector3(0.75, 0, -0.7)
+		_kreatur.add_child(schatten)
+	_tint = Color(0.75, 0.85, 1.0, 1.0) if fluch == "namenlos" else Color.WHITE
+	_geist = fluch == "namenlos"
+	_kreatur.add_child(_baue(0.0))
+	_tint = Color.WHITE
+	_geist = false
+	if fluch == "asche":
+		_asche()
 
 
 func _process(delta: float) -> void:
 	_t += delta
-	queue_redraw()
+	if _kamera:
+		var w := sin(_t * 0.15) * 0.38
+		_kamera.position = Vector3(sin(w) * 6.3, 2.0, cos(w) * 6.3)
+		_kamera.look_at(Vector3(0, 1.45, 0))
+	for i in _fackeln.size():
+		_fackeln[i].light_energy = 2.2 + sin(_t * 11.0 + i * 3.0) * 0.25 + sin(_t * 23.0 + i) * 0.15
+	for i in _flammen.size():
+		var f = _flammen[i]
+		if is_instance_valid(f):
+			f.scale = Vector3(1, 1.0 + sin(_t * 13.0 + i * 1.7) * 0.18, 1)
+	for f in _anim:
+		f.call(_t)
 
 
-func _draw() -> void:
-	var s := minf(size.x / 320.0, size.y / 360.0)
-	var atem := 1.0 + sin(_t * 1.6) * 0.012
-	var off := (size - Vector2(320, 360) * s) / 2.0
-	var basis := Transform2D(0.0, Vector2(s, s * atem), 0.0, off + Vector2(0, 360.0 * s * (1.0 - atem)))
-	_basis = basis
-	_tint = Color.WHITE
-	_spiegeln(false)
-	_aura()
-	var fluch: String = formen.get("fluch", "")
-	if fluch == "spiegel":
-		_basis = basis * Transform2D(0.0, Vector2(22 + sin(_t) * 4, 6))
-		_tint = Color(0.35, 0.05, 0.05, 0.45)
-		_spiegeln(false)
-		_kreatur()
-		_basis = basis
-	_tint = Color(0.75, 0.82, 0.95, 0.72) if fluch == "namenlos" else Color.WHITE
-	_spiegeln(false)
-	_kreatur()
-	_tint = Color.WHITE
-	if fluch == "asche":
-		_glut()
+# ---------- the crypt (built once) ----------
+
+func _gruft() -> void:
+	var env := Environment.new()
+	env.background_mode = Environment.BG_COLOR
+	env.background_color = Color("060405")
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	env.ambient_light_color = Color("3a2620")
+	env.ambient_light_energy = 0.35
+	env.tonemap_mode = Environment.TONE_MAPPER_ACES
+	env.tonemap_exposure = 1.1
+	env.glow_enabled = true
+	env.glow_intensity = 1.1
+	env.glow_bloom = 0.08
+	env.glow_hdr_threshold = 0.9
+	env.fog_enabled = true
+	env.fog_light_color = Color("140b0a")
+	env.fog_density = 0.07
+	env.adjustment_enabled = true
+	env.adjustment_contrast = 1.15
+	env.adjustment_saturation = 0.85
+	var we := WorldEnvironment.new()
+	we.environment = env
+	_vp.add_child(we)
+
+	_kamera = Camera3D.new()
+	_kamera.fov = 38
+	_vp.add_child(_kamera)
+
+	var boden := MeshInstance3D.new()
+	var pm := PlaneMesh.new()
+	pm.size = Vector2(40, 40)
+	boden.mesh = pm
+	var stein := _mat(Color("2a2220"), 0.95)
+	stein.uv1_scale = Vector3(0.6, 0.6, 0.6)
+	boden.material_override = stein
+	_vp.add_child(boden)
+
+	# Pillars in the back.
+	for p in [Vector3(-3.2, 0, -3.0), Vector3(3.4, 0, -2.6), Vector3(-5.5, 0, -0.5), Vector3(5.8, 0, -0.2), Vector3(0.6, 0, -6.5)]:
+		_zylinder(_vp, p, p + Vector3(0, 7, 0), 0.42, 0.38, _mat(Color("2e2624"), 0.9))
+		_zylinder(_vp, p, p + Vector3(0, 0.35, 0), 0.6, 0.55, _mat(Color("251e1c"), 0.9))
+
+	# Summoning circle on the floor.
+	for r in [1.55, 1.25]:
+		var ring := TorusMesh.new()
+		ring.inner_radius = r - 0.025
+		ring.outer_radius = r + 0.025
+		ring.rings = 96
+		var mi := MeshInstance3D.new()
+		mi.mesh = ring
+		mi.position.y = 0.01
+		mi.scale = Vector3(1, 0.2, 1)
+		var m := _leucht(Color("8a1a12"), 2.5)
+		_kreis.append(m)
+		mi.material_override = m
+		_vp.add_child(mi)
+	var stern := []
+	for i in 5:
+		var a := -PI / 2 + i * TAU / 5
+		stern.append(Vector3(cos(a) * 1.25, 0.012, sin(a) * 1.25))
+	for i in 5:
+		var a: Vector3 = stern[i]
+		var b: Vector3 = stern[(i + 2) % 5]
+		var linie := MeshInstance3D.new()
+		var bm := BoxMesh.new()
+		bm.size = Vector3(0.035, 0.005, a.distance_to(b))
+		linie.mesh = bm
+		var m := _leucht(Color("8a1a12"), 2.5)
+		_kreis.append(m)
+		linie.material_override = m
+		_vp.add_child(linie)
+		linie.look_at_from_position((a + b) / 2, b, Vector3.UP)
+
+	# Candles around the circle.
+	for i in 7:
+		var a := i * TAU / 7 + 0.3
+		var p := Vector3(cos(a) * 1.85, 0, sin(a) * 1.85)
+		var h := 0.18 + fmod(i * 0.37, 0.25)
+		_zylinder(_vp, p, p + Vector3(0, h, 0), 0.05, 0.045, _mat(WACHS, 0.5))
+		_flamme(_vp, p + Vector3(0, h + 0.05, 0), 0.6)
+
+	# Light: two torches, a coloured rim light behind, faint cold moonlight.
+	for p in [Vector3(-2.6, 2.4, 1.2), Vector3(2.4, 1.9, 1.6)]:
+		var l := OmniLight3D.new()
+		l.position = p
+		l.light_color = Color("ff8a3a")
+		l.omni_range = 7.0
+		l.omni_attenuation = 1.2
+		l.shadow_enabled = true
+		_vp.add_child(l)
+		_fackeln.append(l)
+		_flamme(_vp, p, 1.6)
+	_rimlicht = OmniLight3D.new()
+	_rimlicht.position = Vector3(0, 1.6, -1.3)
+	_rimlicht.light_energy = 4.0
+	_rimlicht.omni_range = 4.0
+	_vp.add_child(_rimlicht)
+	var mond := DirectionalLight3D.new()
+	mond.light_color = Color("7088b0")
+	mond.light_energy = 0.25
+	mond.rotation_degrees = Vector3(-55, 160, 0)
+	_vp.add_child(mond)
 
 
-func _kreatur() -> void:
-	var muts: Array = formen.get("mutationen", [])
+# ---------- the creature ----------
+
+## Builds one complete creature. zv (Zeitversatz) delays its animation (used by the mirror curse).
+func _baue(zv: float) -> Node3D:
+	var wurzel := Node3D.new()
+	var koerper: String = formen.get("koerper", "")
 	var beine: String = formen.get("beine", "")
-	if beine != "galgen":
-		_flaeche(_ell(Vector2(160, 338), 80, 8), Color(0, 0, 0, 0.5), 0)
-	_beine(beine)
-	_koerper(formen.get("koerper", ""))
-	_arme(formen.get("arme", ""))
-	for m in muts:
-		if m != "motten":
-			_mutation(m)
-	if formen.get("kopf", "") != "":
-		_flaeche(_ell(Vector2(160, 146), 13, 14), FLD, 2)  # neck
-	_kopf(formen.get("kopf", ""))
-	if "motten" in muts:
-		_motten()
+	var hub: float = HUB.get(beine, 0.0)
+	var k := Node3D.new()
+	k.position.y = hub
+	wurzel.add_child(k)
+	if beine == "galgen":
+		_anim.append(func(t: float) -> void:
+			k.rotation.z = sin((t - zv) * 0.7) * 0.06
+			k.position.y = hub + sin((t - zv) * 1.1) * 0.03)
+	else:
+		_anim.append(func(t: float) -> void:
+			k.scale = Vector3(1, 1.0 + sin((t - zv) * 1.6) * 0.015, 1))
+	_beine(k, beine, hub, zv)
+	_koerper(k, koerper, zv)
+	_zylinder(k, Vector3(0, 1.55, 0), Vector3(0, 1.95, 0.03), 0.13, 0.11, _mat(FLEISCH_D))
+	for sx in [-1.0, 1.0]:
+		_arm(k, formen.get("arme", ""), sx, zv)
+	var leib: Array = LEIB.get(koerper, LEIB["kadaver"])
+	for m in formen.get("mutationen", []):
+		_mutation(k, m, leib[0], leib[1], hub, zv)
+	_kopf(k, formen.get("kopf", ""), Vector3(0, 2.08, 0.04), zv)
+	return wurzel
 
 
-# ---------- body parts ----------
-
-func _koerper(f: String) -> void:
+func _koerper(k: Node3D, f: String, zv: float) -> void:
 	match f:
 		"kadaver":
-			_flaeche(_ell(Vector2(160, 200), 70, 58), FL)
-			_strich(_quad(Vector2(108, 230), Vector2(160, 205), Vector2(212, 230)), FLD, 4)
-			_strich(PackedVector2Array([Vector2(126, 172), Vector2(146, 206)]), O, 2)
-			for i in 4:
-				var p := Vector2(126, 172).lerp(Vector2(146, 206), (i + 0.5) / 4.0)
-				_strich(PackedVector2Array([p + Vector2(-6, 3), p + Vector2(6, -3)]), O, 2)
-		"kaefig":
-			_flaeche(_ell(Vector2(160, 202), 46, 52), Color("1d1212"), 0)
-			_knochen(PackedVector2Array([Vector2(160, 150), Vector2(160, 255)]), 8)
+			_kugel(k, Vector3(0, 1.15, 0), 1.0, _mat(FLEISCH, 0.55), Vector3(0.62, 0.55, 0.55))
+			_kugel(k, Vector3(0.25, 1.35, 0.2), 1.0, _mat(FLEISCH_D, 0.6), Vector3(0.3, 0.25, 0.3))
 			for i in 5:
-				var y := 162.0 + i * 20
-				for sx in [-1.0, 1.0]:
-					_knochen(_quad(Vector2(160, y), Vector2(160 + sx * 60, y + 4), Vector2(160 + sx * 52, y + 26)), 5)
-			_knochen(_quad(Vector2(134, 254), Vector2(160, 272), Vector2(186, 254)), 8)
+				var p := Vector3(-0.32 + i * 0.07, 1.42 - i * 0.09, 0.47)
+				_zylinder(k, p + Vector3(-0.06, -0.03, 0), p + Vector3(0.06, 0.03, 0.02), 0.012, 0.012, _mat(Color("1a1010")))
+		"kaefig":
+			_zylinder(k, Vector3(0, 0.55, -0.28), Vector3(0, 1.8, -0.22), 0.06, 0.05, _mat(KNOCHEN, 0.6))
+			for i in 6:
+				var y := 1.62 - i * 0.18
+				var r := 0.42 - absf(i - 2.0) * 0.04
+				var ring := _ring(k, Vector3(0, y, 0), r, 0.03, _mat(KNOCHEN, 0.6))
+				ring.scale = Vector3(1, 1, 0.85)
+				ring.rotation.x = 0.25
+			_ring(k, Vector3(0, 0.6, -0.05), 0.3, 0.05, _mat(KNOCHEN, 0.6))
+			var herz := _kugel(k, Vector3(0, 1.25, -0.05), 0.16, _leucht(BLUT, 3.0))
+			var licht := _licht(k, Vector3(0, 1.25, 0.1), BLUT, 1.5, 1.6)
+			_anim.append(func(t: float) -> void:
+				var s := 1.0 + pow(maxf(0.0, sin((t - zv) * 4.5)), 8.0) * 0.35
+				herz.scale = Vector3.ONE * s
+				licht.light_energy = 1.0 + s * 0.8)
 		"glocke":
-			var p := _pfad([_quad(Vector2(112, 255), Vector2(112, 165), Vector2(160, 148)), _quad(Vector2(160, 148), Vector2(208, 165), Vector2(208, 255))])
-			_flaeche(p, ME)
-			_strich(_quad(Vector2(130, 180), Vector2(160, 166), Vector2(190, 180)), Color("c99a4b"), 3)
-			_strich(PackedVector2Array([Vector2(160, 188), Vector2(160, 232)]), Color("4a3818"), 4)
-			_strich(PackedVector2Array([Vector2(145, 202), Vector2(175, 202)]), Color("4a3818"), 4)
-			var schwing := sin(_t * 2.2) * 8
-			_kreis(Vector2(160 + schwing, 270), 9, Color("3a2a14"))
-			_flaeche(PackedVector2Array([Vector2(100, 250), Vector2(220, 250), Vector2(220, 262), Vector2(100, 262)]), Color("6b5028"), 2)
+			var m := _mat(BRONZE, 0.35, 0.85)
+			_zylinder(k, Vector3(0, 0.6, 0), Vector3(0, 1.55, 0), 0.6, 0.3, m)
+			_kugel(k, Vector3(0, 1.55, 0), 0.3, m, Vector3(1, 0.6, 1))
+			_ring(k, Vector3(0, 0.62, 0), 0.62, 0.05, m)
+			_ring(k, Vector3(0, 1.2, 0), 0.47, 0.025, _mat(Color("5a4320"), 0.4, 0.8))
+			var kloeppel := Node3D.new()
+			kloeppel.position = Vector3(0, 0.9, 0)
+			k.add_child(kloeppel)
+			_zylinder(kloeppel, Vector3.ZERO, Vector3(0, -0.4, 0), 0.03, 0.03, _mat(EISEN, 0.5, 0.7))
+			_kugel(kloeppel, Vector3(0, -0.42, 0), 0.09, _mat(EISEN, 0.5, 0.7))
+			_anim.append(func(t: float) -> void:
+				kloeppel.rotation.z = sin((t - zv) * 2.2) * 0.35)
 		"wurm":
-			var segs := [[245.0, 46.0, 20.0], [220.0, 50.0, 22.0], [193.0, 46.0, 21.0], [168.0, 38.0, 18.0]]
+			var segs := [[0.72, 0.48, 0.3], [1.02, 0.52, 0.3], [1.32, 0.46, 0.28], [1.6, 0.36, 0.24]]
 			for i in segs.size():
-				var sg: Array = segs[i]
-				var c := Vector2(160 + sin(_t * 2 + i) * 4, sg[0])
-				_flaeche(_ell(c, sg[1], sg[2]), FL)
-				_strich(_quad(c + Vector2(-sg[1] * 0.7, 0), c + Vector2(0, sg[2] * 0.8), c + Vector2(sg[1] * 0.7, 0)), FLD, 3)
+				var s: Array = segs[i]
+				var seg := _kugel(k, Vector3(0, s[0], 0), 1.0, _mat(FLEISCH, 0.45), Vector3(s[1], s[2], s[1] * 0.9))
+				_ring(k, Vector3(0, s[0] - s[2] * 0.6, 0), s[1] * 0.82, 0.03, _mat(FLEISCH_D, 0.5)).scale = Vector3(1, 1, 0.9)
+				var phase := i * 0.8
+				_anim.append(func(t: float) -> void:
+					seg.position.x = sin((t - zv) * 2.0 + phase) * 0.04)
 
 
-func _kopf(f: String) -> void:
+func _kopf(k: Node3D, f: String, h: Vector3, zv: float) -> void:
 	match f:
 		"ziege":
-			for sp in [false, true]:
-				_spiegeln(sp)
-				_flaeche(_pfad([_kubik(Vector2(140, 100), Vector2(108, 66), Vector2(88, 96), Vector2(110, 122)), _kubik(Vector2(110, 122), Vector2(112, 100), Vector2(124, 94), Vector2(140, 110))]), KN)
-			_spiegeln(false)
-			_flaeche(_pfad([_quad(Vector2(138, 88), Vector2(160, 72), Vector2(182, 88)), _quad(Vector2(180, 130), Vector2(160, 152), Vector2(140, 130))]), KN)
-			var gluehen := 0.6 + sin(_t * 3) * 0.4
-			for x in [150.0, 170.0]:
-				_flaeche(_ell(Vector2(x, 106), 6, 8), Color("1a0d0d"), 0)
-				_kreis(Vector2(x, 107), 2.2, Color(BLUT, gluehen), 0)
-			_strich(PackedVector2Array([Vector2(156, 124), Vector2(160, 130), Vector2(164, 124)]), O, 2)
+			_kugel(k, h, 0.27, _mat(KNOCHEN, 0.55), Vector3(0.85, 1.0, 0.95))
+			_kugel(k, h + Vector3(0, -0.16, 0.17), 0.14, _mat(KNOCHEN, 0.55), Vector3(0.8, 0.75, 1.35))
+			for sx in [-1.0, 1.0]:
+				_kugel(k, h + Vector3(sx * 0.1, 0.03, 0.2), 0.075, _mat(Color("0a0505")))
+				_kugel(k, h + Vector3(sx * 0.1, 0.03, 0.25), 0.025, _leucht(BLUT, 6.0))
+				var mitte := h + Vector3(sx * 0.22, 0.06, -0.06)
+				for i in 28:
+					var t := i / 27.0
+					var a := PI * 0.5 - t * PI * 1.6
+					var r := 0.24 * (1.0 - 0.45 * t)
+					var p := mitte + Vector3(sx * cos(a) * r, sin(a) * r, -0.12 * t + 0.03)
+					_kugel(k, p, 0.08 * (1.0 - 0.65 * t), _mat(HORN, 0.5))
+			_licht(k, h + Vector3(0, 0, 0.45), BLUT, 0.6, 1.0)
 		"augen":
-			_kreis(Vector2(160, 110), 32, FLD, 3)
-			var augen := [[160, 100, 11], [142, 112, 8], [178, 114, 9], [152, 128, 6], [170, 88, 6], [145, 94, 5], [174, 131, 5]]
-			for i in augen.size():
-				_auge(Vector2(augen[i][0], augen[i][1]), augen[i][2], i)
+			_kugel(k, h, 0.3, _mat(FLEISCH_D, 0.5))
+			var rng := RandomNumberGenerator.new()
+			rng.seed = 7
+			for i in 10:
+				var d := Vector3(rng.randf_range(-0.9, 0.9), rng.randf_range(-0.8, 0.9), rng.randf_range(0.2, 1.0)).normalized()
+				_auge(k, h + d * 0.27, d, rng.randf_range(0.05, 0.1), i, zv)
 		"kerze":
-			for x in [130.0, 190.0]:
-				_flaeche(_rect(x - 7, 114, 14, 28), WA, 2)
-				_flamme(Vector2(x, 112), 14)
-			_flaeche(_rect(142, 88, 36, 54), WA, 3)
-			_flaeche(_ell(Vector2(147, 96), 4, 10), Color("f6eedb"), 0)
-			_flaeche(_ell(Vector2(170, 99), 3, 13), Color("f6eedb"), 0)
-			for x in [152.0, 168.0]:
-				_flaeche(_ell(Vector2(x, 114), 3, 6), Color("2a1a10"), 0)
-			_strich(PackedVector2Array([Vector2(160, 88), Vector2(160, 80)]), O, 2)
-			_flamme(Vector2(160, 82), 26)
-		"kiefer":
-			_flaeche(_ell(Vector2(160, 110), 26, 38), FL)
-			var auf := 1.0 + sin(_t * 1.3) * 0.15
-			_flaeche(_ell(Vector2(160, 110), 12 * auf, 30), Color("1a0808"), 0)
+			_zylinder(k, h + Vector3(0, -0.2, 0), h + Vector3(0, 0.25, 0), 0.16, 0.15, _mat(WACHS, 0.45))
 			for i in 6:
-				var y := 86.0 + i * 9
-				_flaeche(PackedVector2Array([Vector2(146, y), Vector2(156, y + 3), Vector2(146, y + 7)]), KN, 1)
-				_flaeche(PackedVector2Array([Vector2(174, y), Vector2(164, y + 3), Vector2(174, y + 7)]), KN, 1)
+				var a := i * TAU / 6 + 0.4
+				_kugel(k, h + Vector3(cos(a) * 0.15, 0.2 - fmod(i * 0.13, 0.2), sin(a) * 0.15), 0.035, _mat(Color("f2e8d0"), 0.4), Vector3(1, 2.2, 1))
+			for sx in [-1.0, 1.0]:
+				_kugel(k, h + Vector3(sx * 0.06, 0.02, 0.14), 0.03, _mat(Color("1a0c06")), Vector3(1, 1.8, 1))
+				var p := h + Vector3(sx * 0.27, -0.12, 0)
+				_zylinder(k, p, p + Vector3(0, 0.22, 0), 0.06, 0.055, _mat(WACHS, 0.45))
+				_flamme(k, p + Vector3(0, 0.28, 0), 0.6)
+			_flamme(k, h + Vector3(0, 0.33, 0), 1.0)
+			var licht := _licht(k, h + Vector3(0, 0.45, 0.1), GLUT, 2.0, 3.0)
+			_anim.append(func(t: float) -> void:
+				licht.light_energy = 1.8 + sin((t - zv) * 15.0) * 0.3)
+		"kiefer":
+			_kugel(k, h + Vector3(0, 0.02, 0), 0.26, _mat(FLEISCH, 0.5), Vector3(0.85, 1.35, 0.8))
+			var schlitz := _kugel(k, h + Vector3(0, 0.02, 0.15), 0.26, _mat(Color("120404")), Vector3(0.25, 1.15, 0.3))
+			for i in 7:
+				var y := -0.24 + i * 0.08
+				for sx in [-1.0, 1.0]:
+					_zylinder(k, h + Vector3(sx * 0.1, y, 0.18), h + Vector3(sx * 0.02, y - 0.02, 0.21), 0.022, 0.0, _mat(KNOCHEN, 0.4))
+			_anim.append(func(t: float) -> void:
+				schlitz.scale.x = 0.25 * (1.0 + sin((t - zv) * 1.3) * 0.25))
 
 
-func _arme(f: String) -> void:
-	for sp in [false, true]:
-		_spiegeln(sp)
-		var w := sin(_t * 1.5 + (2.0 if sp else 0.0))
-		match f:
-			"sense":
-				var hand := Vector2(72, 250 + w * 3)
-				var arm := PackedVector2Array([Vector2(115, 172), Vector2(82, 212), hand])
-				_strich(arm, O, 16)
-				_strich(arm, FL, 12)
-				_flaeche(_pfad([_quad(hand, hand + Vector2(-42, -20), hand + Vector2(-32, -80)), _quad(hand + Vector2(-32, -80), hand + Vector2(-17, -35), hand + Vector2(6, -6))]), KN, 2)
-			"ranken":
-				if not sp:
-					_ranke(_kubik(Vector2(115, 175), Vector2(80, 170 + w * 8), Vector2(70, 210), Vector2(48, 200 + w * 6)), 9)
-					_ranke(_kubik(Vector2(118, 198), Vector2(90, 220), Vector2(92, 250 + w * 8), Vector2(60, 262)), 8)
-				else:
-					_ranke(_kubik(Vector2(118, 185), Vector2(85, 160 + w * 8), Vector2(75, 130), Vector2(55, 135 + w * 6)), 9)
-			"ketten":
-				var ende := Vector2(62 + w * 4, 252)
-				var bogen := _quad(Vector2(115, 175), Vector2(78, 228), ende, 9)
-				for p in bogen:
-					draw_arc(p, 5, 0, TAU, 12, _k(KETTE), 3, true)
-				_strich(_pfad([_quad(ende, ende + Vector2(-4, 24), ende + Vector2(14, 22)), PackedVector2Array([ende + Vector2(18, 10)])]), Color("a09a90"), 4)
-			"keine":
-				_kreis(Vector2(114, 176), 9, FLD)
-				_strich(PackedVector2Array([Vector2(109, 171), Vector2(119, 181)]), O, 2)
-				_strich(PackedVector2Array([Vector2(119, 171), Vector2(109, 181)]), O, 2)
-	_spiegeln(false)
+func _arm(k: Node3D, f: String, sx: float, zv: float) -> void:
+	var gelenk := Node3D.new()
+	gelenk.position = Vector3(sx * 0.48, 1.5, 0)
+	k.add_child(gelenk)
+	var phase := 0.0 if sx < 0 else 2.0
+	match f:
+		"sense":
+			var fl := _mat(FLEISCH, 0.5)
+			var ell := Vector3(sx * 0.35, -0.45, 0.15)
+			var hand := Vector3(sx * 0.45, -0.85, 0.3)
+			_zylinder(gelenk, Vector3.ZERO, ell, 0.1, 0.08, fl)
+			_kugel(gelenk, ell, 0.085, fl)
+			_zylinder(gelenk, ell, hand, 0.08, 0.06, fl)
+			var klinge := _mat(Color("c8c0b4"), 0.2, 0.75)
+			var vor := hand
+			for i in 10:
+				var t := (i + 1) / 10.0
+				var p := hand + Vector3(sx * 0.45 * sin(t * PI * 0.55), 1.0 * t, 0.12 * t)
+				var seg := _zylinder(gelenk, vor, p, 0.09 * (1.0 - t * 0.85) + 0.01, 0.09 * (1.0 - t * 0.85), klinge)
+				seg.scale.z = 0.18
+				vor = p
+			_anim.append(func(t: float) -> void:
+				gelenk.rotation.z = sin((t - zv) * 1.4 + phase) * 0.08)
+		"ranken":
+			var anzahl := 2 if sx < 0 else 1
+			for j in anzahl:
+				var kugeln := []
+				for i in 18:
+					var r := 0.1 * (1.0 - i / 18.0) + 0.02
+					kugeln.append(_kugel(gelenk, Vector3.ZERO, r, _mat(FLEISCH, 0.35)))
+				var ph := phase + j * 2.4
+				var hoch := 0.25 if j == 0 else -0.35
+				_anim.append(func(t: float) -> void:
+					var tt := t - zv
+					for i in kugeln.size():
+						var u := i / 17.0
+						kugeln[i].position = Vector3(sx * (0.05 + 0.85 * u), hoch * u + 0.22 * sin(u * 3.0 + tt * 1.8 + ph) * u, 0.15 + 0.25 * sin(u * 4.0 + tt * 1.3 + ph) * u))
+		"ketten":
+			var eisen := _mat(EISEN, 0.45, 0.8)
+			var ende := Vector3(sx * 0.32, -0.95, 0.3)
+			for i in 11:
+				var t := i / 10.0
+				var p := Vector3.ZERO.lerp(ende, t) + Vector3(sx * 0.18 * sin(t * PI), 0, 0)
+				var g := _ring(gelenk, p, 0.05, 0.014, eisen)
+				g.rotation = Vector3(PI / 2, 0, (PI / 2 if i % 2 == 0 else 0.0))
+			var haken := ende + Vector3(0, -0.06, 0)
+			_zylinder(gelenk, haken, haken + Vector3(0, -0.2, 0), 0.025, 0.025, eisen)
+			_zylinder(gelenk, haken + Vector3(0, -0.2, 0), haken + Vector3(sx * 0.1, -0.28, 0), 0.025, 0.025, eisen)
+			_zylinder(gelenk, haken + Vector3(sx * 0.1, -0.28, 0), haken + Vector3(sx * 0.16, -0.12, 0), 0.025, 0.0, eisen)
+			_anim.append(func(t: float) -> void:
+				gelenk.rotation.z = sin((t - zv) * 1.2 + phase) * 0.12)
+		"keine":
+			_kugel(gelenk, Vector3(sx * 0.02, 0, 0), 0.13, _mat(FLEISCH_D, 0.5))
+			for i in 3:
+				var p := Vector3(sx * 0.05, 0.08 - i * 0.07, 0.11)
+				_zylinder(gelenk, p + Vector3(-0.04, 0, 0), p + Vector3(0.04, 0, 0.01), 0.008, 0.008, _mat(Color("1a1010")))
 
 
-func _beine(f: String) -> void:
-	for sp in [false, true]:
-		_spiegeln(sp)
-		match f:
-			"spinne":
+func _beine(k: Node3D, f: String, hub: float, zv: float) -> void:
+	match f:
+		"spinne":
+			var m := _mat(CHITIN, 0.2, 0.3)
+			for sx in [-1.0, 1.0]:
 				for i in 3:
-					var a := Vector2(140, 235 + i * 8)
-					var knie := Vector2(95 - i * 8, 200 + i * 22)
-					var fuss := Vector2(80 - i * 12 + sin(_t * 3 + i + (1.5 if sp else 0.0)) * 4, 322 + i * 6)
-					var bein := PackedVector2Array([a, knie, fuss])
-					_strich(bein, O, 8)
-					_strich(bein, Color("3a2424"), 5)
-					_kreis(knie, 4, Color("2a1a1a"), 0)
-			"stelzen":
-				_knochen(PackedVector2Array([Vector2(146, 250), Vector2(132, 334)]), 10)
-				_kreis(Vector2(132, 334), 7, KN)
-			"galgen":
-				var ende := Vector2(124, 150)
-				for i in 12:
-					draw_arc(Vector2(122, 0).lerp(ende, i / 11.0), 5, 0, TAU, 12, _k(KETTE), 3, true)
-	_spiegeln(false)
-	if f == "masse":
-		_flaeche(_pfad([_quad(Vector2(95, 240), Vector2(80, 330), Vector2(70, 336)), _quad(Vector2(250, 336), Vector2(240, 330), Vector2(225, 240))]), FLD)
-		for i in 3:
-			_flaeche(_ell(Vector2(90 + i * 60, 342), 12, 3), Color(FLD, 0.6), 0)
+					var z := 0.25 - i * 0.25
+					var o := _zylinder(k, Vector3.ZERO, Vector3.UP, 0.05, 0.04, m)
+					var u := _zylinder(k, Vector3.ZERO, Vector3.UP, 0.04, 0.01, m)
+					var knie := _kugel(k, Vector3.ZERO, 0.055, m)
+					var ph := i * 2.1 + (0.0 if sx < 0 else 1.0)
+					_anim.append(func(t: float) -> void:
+						var tt := t - zv
+						var hl := Vector3(sx * 0.25, 0.75, z)
+						var kn := Vector3(sx * 0.95, 1.1 + sin(tt * 6.0 + ph) * 0.05, z * 2.0)
+						var fu := Vector3(sx * 1.25, -hub + maxf(0.0, sin(tt * 6.0 + ph)) * 0.08, z * 3.2)
+						_setze(o, hl, kn)
+						_setze(u, kn, fu)
+						knie.position = kn)
+		"masse":
+			_kugel(k, Vector3(0, 0.38, 0), 1.0, _mat(FLEISCH_D, 0.12), Vector3(0.85, 0.45, 0.75))
+			for i in 4:
+				var a := i * 1.7
+				_kugel(k, Vector3(cos(a) * 0.95, 0.02, sin(a) * 0.7), 0.15, _mat(FLEISCH_D, 0.1), Vector3(1.2, 0.15, 1))
+		"stelzen":
+			var m := _mat(KNOCHEN, 0.55)
+			for sx in [-1.0, 1.0]:
+				var a := Vector3(sx * 0.2, 0.65, 0)
+				var kn := Vector3(sx * 0.3, 0.05, 0.12)
+				var fu := Vector3(sx * 0.33, -hub + 0.05, 0.05)
+				_zylinder(k, a, kn, 0.06, 0.05, m)
+				_zylinder(k, kn, fu, 0.05, 0.04, m)
+				_kugel(k, kn, 0.08, m)
+				_kugel(k, fu, 0.07, m)
+				_kugel(k, a, 0.08, m)
+		"galgen":
+			var eisen := _mat(EISEN, 0.45, 0.8)
+			for sx in [-1.0, 1.0]:
+				for i in 28:
+					var g := _ring(k, Vector3(sx * 0.3, 1.7 + i * 0.12, 0), 0.05, 0.014, eisen)
+					g.rotation = Vector3(0, PI / 2 if i % 2 == 0 else 0.0, PI / 2)
 
 
-func _mutation(f: String) -> void:
+func _mutation(k: Node3D, f: String, c: Vector3, r: Vector3, hub: float, zv: float) -> void:
+	var rng := RandomNumberGenerator.new()
+	rng.seed = f.hash()
+	var punkt := func(d: Vector3) -> Vector3:
+		return c + Vector3(d.x * r.x, d.y * r.y, d.z * r.z)
 	match f:
 		"saeure":
-			_flaeche(_ell(Vector2(160, 338), 60, 6), Color(0.6, 0.82, 0.23, 0.45), 0)
-			for i in 4:
-				var x := 128.0 + i * 22
-				var y := 245.0 + fmod(_t * 40.0 + i * 23.0, 90.0)
-				_tropfen(Vector2(x, 238 + (i % 2) * 8))
-				_tropfen(Vector2(x + 3, y))
+			var gift := _leucht(SAEURE, 2.5)
+			var pfuetze := MeshInstance3D.new()
+			var cm := CylinderMesh.new()
+			cm.top_radius = 0.55
+			cm.bottom_radius = 0.55
+			cm.height = 0.01
+			pfuetze.mesh = cm
+			pfuetze.position = Vector3(0, -hub + 0.02, 0.1)
+			pfuetze.material_override = _leucht(SAEURE.darkened(0.5), 1.2)
+			k.add_child(pfuetze)
+			_licht(k, Vector3(0, -hub + 0.3, 0.4), SAEURE, 1.2, 1.5)
+			for i in 6:
+				var d := Vector3(rng.randf_range(-0.7, 0.7), rng.randf_range(-0.9, -0.3), rng.randf_range(0.3, 1.0)).normalized()
+				_kugel(k, punkt.call(d), 0.035, gift, Vector3(1, 1.6, 1))
+				var tropfen := _kugel(k, Vector3.ZERO, 0.03, gift, Vector3(1, 1.8, 1))
+				var start: Vector3 = punkt.call(d)
+				var ph := rng.randf()
+				_anim.append(func(t: float) -> void:
+					var u := fmod((t - zv) * 0.8 + ph, 1.0)
+					tropfen.position = start.lerp(Vector3(start.x, -hub + 0.02, start.z), u * u))
 		"dornen":
-			for d in [[118, 162, -40], [132, 150, -20], [160, 146, 0], [188, 150, 20], [202, 162, 40], [110, 215, -80], [210, 215, 80]]:
-				var tr := Transform2D(deg_to_rad(d[2]), Vector2(d[0], d[1]))
-				_flaeche(PackedVector2Array([tr * Vector2(-6, 0), tr * Vector2(0, -26), tr * Vector2(6, 0)]), KN, 2)
+			for i in 12:
+				var d := Vector3(rng.randf_range(-1, 1), rng.randf_range(-0.5, 1), rng.randf_range(-0.4, 1)).normalized()
+				var p: Vector3 = punkt.call(d)
+				_zylinder(k, p - d * 0.05, p + d * rng.randf_range(0.25, 0.45), 0.05, 0.0, _mat(KNOCHEN, 0.5))
 		"augen":
-			var augen := [[134, 200, 7], [184, 190, 6], [166, 232, 5]]
-			for i in augen.size():
-				_auge(Vector2(augen[i][0], augen[i][1]), augen[i][2], i + 10)
-		"beulen":
-			for b in [[128, 214, 9], [190, 204, 11], [150, 178, 7], [176, 240, 6]]:
-				var p := Vector2(b[0], b[1])
-				var r: float = b[2] * (1.0 + sin(_t * 2 + b[0]) * 0.06)
-				draw_circle(p, r, _k(Color("c9b25a")))
-				draw_arc(p, r, 0, TAU, 24, _k(Color("6b5a20")), 2, true)
-				draw_circle(p + Vector2(-r, -r) * 0.3, r * 0.3, _k(Color(1, 1, 0.85, 0.6)))
-		"maul":
-			_flaeche(_ell(Vector2(160, 214), 22, 9 + sin(_t * 2) * 3), Color("1a0808"), 2)
 			for i in 5:
-				var x := 147.0 + i * 6
-				_flaeche(PackedVector2Array([Vector2(x, 207), Vector2(x + 3, 213), Vector2(x + 6, 207)]), KN, 0)
+				var d := Vector3(rng.randf_range(-0.8, 0.8), rng.randf_range(-0.6, 0.7), rng.randf_range(0.5, 1)).normalized()
+				_auge(k, punkt.call(d) - d * 0.02, d, rng.randf_range(0.06, 0.1), i + 20, zv)
+		"beulen":
+			for i in 8:
+				var d := Vector3(rng.randf_range(-1, 1), rng.randf_range(-0.7, 0.9), rng.randf_range(0, 1)).normalized()
+				var b := _kugel(k, punkt.call(d), rng.randf_range(0.06, 0.13), _mat(Color("a8923a"), 0.15))
+				var ph := rng.randf() * TAU
+				_anim.append(func(t: float) -> void:
+					b.scale = Vector3.ONE * (1.0 + sin((t - zv) * 2.0 + ph) * 0.08))
+		"maul":
+			var m: Vector3 = punkt.call(Vector3(0, -0.15, 1).normalized()) + Vector3(0, 0, 0.02)
+			var loch := _kugel(k, m, 0.22, _mat(Color("120404")), Vector3(1, 0.35, 0.3))
+			for i in 6:
+				var x := -0.15 + i * 0.06
+				_zylinder(k, m + Vector3(x, 0.08, 0.02), m + Vector3(x, 0.0, 0.06), 0.022, 0.0, _mat(KNOCHEN, 0.4))
+				_zylinder(k, m + Vector3(x + 0.03, -0.08, 0.02), m + Vector3(x + 0.03, -0.01, 0.06), 0.02, 0.0, _mat(KNOCHEN, 0.4))
+			_anim.append(func(t: float) -> void:
+				loch.scale.y = 0.35 + sin((t - zv) * 2.0) * 0.1)
+		"motten":
+			var fl := _mat(Color("cfc6b0"), 0.8)
+			fl.cull_mode = BaseMaterial3D.CULL_DISABLED
+			fl.emission_enabled = true
+			fl.emission = Color("cfc6b0")
+			fl.emission_energy_multiplier = 0.25
+			for i in 9:
+				var motte := Node3D.new()
+				k.add_child(motte)
+				var fluegel := []
+				for sx in [-1.0, 1.0]:
+					var q := MeshInstance3D.new()
+					var qm := QuadMesh.new()
+					qm.size = Vector2(0.07, 0.05)
+					q.mesh = qm
+					q.material_override = fl
+					q.position.x = sx * 0.035
+					motte.add_child(q)
+					fluegel.append(q)
+				var ph := i * TAU / 9.0
+				_anim.append(func(t: float) -> void:
+					var tt := t - zv
+					var a := tt * 0.7 + ph
+					motte.position = Vector3(cos(a) * 0.9, 2.0 + sin(a * 1.7) * 0.4, sin(a) * 0.7)
+					var flap := sin(tt * 25.0 + ph) * 0.9
+					fluegel[0].rotation.y = flap
+					fluegel[1].rotation.y = -flap)
 
 
-func _motten() -> void:
-	for i in 6:
-		var a := _t * 0.8 + i * TAU / 6.0
-		var p := Vector2(160, 115) + Vector2(cos(a) * 75, sin(a * 1.3) * 48)
-		var flug := absf(sin(_t * 12 + i)) * 5 + 1
-		_flaeche(_ell(p + Vector2(-4, 0), flug, 4), Color("cfc6b0"), 0)
-		_flaeche(_ell(p + Vector2(4, 0), flug, 4), Color("cfc6b0"), 0)
+func _auge(k: Node3D, p: Vector3, d: Vector3, r: float, i: int, zv: float) -> void:
+	_kugel(k, p, r, _mat(AUGWEISS, 0.15))
+	var pupille := _kugel(k, p + d * r * 0.8, r * 0.45, _leucht(BLUT, 2.5))
+	_anim.append(func(t: float) -> void:
+		var tt := t - zv
+		var w := Vector3(sin(tt * 0.7 + i), cos(tt * 0.5 + i * 1.7), 0) * 0.25
+		pupille.position = p + (d + w).normalized() * r * 0.8)
 
 
-func _aura() -> void:
-	if aura.a <= 0.0:
-		return
-	var puls := 1.0 + sin(_t * 1.2) * 0.04
-	for i in 9:
-		draw_circle(Vector2(160, 195), (155 - i * 15) * puls, Color(aura, 0.06))
+func _asche() -> void:
+	var p := CPUParticles3D.new()
+	p.amount = 70
+	p.lifetime = 5.0
+	p.preprocess = 5.0
+	p.emission_shape = CPUParticles3D.EMISSION_SHAPE_BOX
+	p.emission_box_extents = Vector3(1.6, 0.1, 1.2)
+	p.direction = Vector3.UP
+	p.spread = 25
+	p.gravity = Vector3(0.1, 0.25, 0)
+	p.initial_velocity_min = 0.2
+	p.initial_velocity_max = 0.5
+	p.scale_amount_min = 0.5
+	p.scale_amount_max = 1.2
+	var sm := SphereMesh.new()
+	sm.radius = 0.012
+	sm.height = 0.024
+	sm.material = _leucht(GLUT, 6.0)
+	p.mesh = sm
+	_kreatur.add_child(p)
 
 
-func _glut() -> void:
-	for i in 16:
-		var x := 50.0 + fmod(i * 37.0, 220.0) + sin(_t + i) * 6
-		var y := 340.0 - fmod(_t * 28.0 + i * 53.0, 340.0)
-		draw_circle(Vector2(x, y), 1.5 + (i % 3) * 0.7, Color(GLUT, clampf(y / 340.0, 0.0, 1.0)))
+# ---------- building blocks ----------
+
+func _mat(farbe: Color, rauh := 0.7, metall := 0.0) -> StandardMaterial3D:
+	var m := StandardMaterial3D.new()
+	m.albedo_color = Color(farbe.r * _tint.r, farbe.g * _tint.g, farbe.b * _tint.b, _tint.a * (0.55 if _geist else 1.0))
+	m.roughness = rauh
+	m.metallic = metall
+	m.normal_enabled = true
+	m.normal_texture = _normal
+	m.normal_scale = 0.7
+	m.uv1_triplanar = true
+	m.uv1_scale = Vector3(2.5, 2.5, 2.5)
+	m.rim_enabled = true
+	m.rim = 0.35
+	m.rim_tint = 0.6
+	if _geist:
+		m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	return m
 
 
-# ---------- small pieces ----------
-
-func _auge(p: Vector2, r: float, i: int) -> void:
-	_kreis(p, r, AUGE, 2)
-	var blick := Vector2(sin(_t * 0.7 + i), cos(_t * 0.5 + i * 1.7)) * r * 0.25
-	_kreis(p + blick, r * 0.45, BLUT, 0)
-	_kreis(p + blick, r * 0.18, Color.BLACK, 0)
-
-
-func _flamme(fuss: Vector2, h: float) -> void:
-	var flacker := 1.0 + sin(_t * 9 + fuss.x) * 0.1
-	var spitze := fuss + Vector2(sin(_t * 5 + fuss.x) * 2, -h * flacker)
-	draw_circle(fuss + Vector2(0, -h * 0.4), h * 0.9, Color(GLUT, 0.12))
-	_flaeche(_pfad([_quad(fuss, fuss + Vector2(-h * 0.4, -h * 0.4), spitze), _quad(spitze, fuss + Vector2(h * 0.4, -h * 0.4), fuss)]), Color("f4a63a"), 0)
-	var innen := fuss + (spitze - fuss) * 0.55
-	_flaeche(_pfad([_quad(fuss, fuss + Vector2(-h * 0.18, -h * 0.25), innen), _quad(innen, fuss + Vector2(h * 0.18, -h * 0.25), fuss)]), Color("fff0b0"), 0)
+func _leucht(farbe: Color, energie: float) -> StandardMaterial3D:
+	var m := StandardMaterial3D.new()
+	m.albedo_color = farbe
+	m.emission_enabled = true
+	m.emission = farbe
+	m.emission_energy_multiplier = energie
+	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	return m
 
 
-func _tropfen(p: Vector2) -> void:
-	_flaeche(_pfad([_quad(p, p + Vector2(-6, 10), p + Vector2(0, 14)), _quad(p + Vector2(0, 14), p + Vector2(6, 10), p)]), Color("9bd13a"), 0)
+func _kugel(eltern: Node, pos: Vector3, r: float, m: Material, skala := Vector3.ONE) -> MeshInstance3D:
+	var mi := MeshInstance3D.new()
+	var sm := SphereMesh.new()
+	sm.radius = r
+	sm.height = r * 2.0
+	sm.radial_segments = 24
+	sm.rings = 12
+	mi.mesh = sm
+	mi.material_override = m
+	mi.position = pos
+	mi.scale = skala
+	eltern.add_child(mi)
+	return mi
 
 
-func _knochen(p: PackedVector2Array, w: float) -> void:
-	_strich(p, O, w + 3)
-	_strich(p, KN, w)
+## A cylinder (or cone if r_b = 0) from point a to point b.
+func _zylinder(eltern: Node, a: Vector3, b: Vector3, r_a: float, r_b: float, m: Material) -> MeshInstance3D:
+	var mi := MeshInstance3D.new()
+	var cm := CylinderMesh.new()
+	cm.bottom_radius = r_a
+	cm.top_radius = r_b
+	cm.height = 1.0
+	cm.radial_segments = 16
+	cm.rings = 1
+	mi.mesh = cm
+	mi.material_override = m
+	eltern.add_child(mi)
+	_setze(mi, a, b)
+	return mi
 
 
-func _ranke(p: PackedVector2Array, w: float) -> void:
-	_strich(p, O, w + 4)
-	_strich(p, FL, w)
+func _setze(mi: Node3D, a: Vector3, b: Vector3) -> void:
+	var d := b - a
+	var laenge := maxf(d.length(), 0.001)
+	var dicke := mi.scale.z if mi.scale.z > 0.0 else 1.0
+	mi.basis = Basis(Quaternion(Vector3.UP, d / laenge))
+	mi.scale = Vector3(1, laenge, dicke)
+	mi.position = (a + b) / 2.0
 
 
-# ---------- drawing helpers ----------
-
-## Applies the base transform, optionally mirrored left <-> right around x = 160.
-func _spiegeln(an: bool) -> void:
-	var m := _basis
-	if an:
-		m = _basis * Transform2D(Vector2(-1, 0), Vector2(0, 1), Vector2(320, 0))
-	draw_set_transform_matrix(m)
-
-
-func _k(c: Color) -> Color:
-	return Color(c.r * _tint.r, c.g * _tint.g, c.b * _tint.b, c.a * _tint.a)
-
-
-func _flaeche(p: PackedVector2Array, farbe: Color, rand := 3.0) -> void:
-	draw_colored_polygon(p, _k(farbe))
-	if rand > 0.0:
-		var q := p.duplicate()
-		q.append(p[0])
-		draw_polyline(q, _k(O), rand, true)
+func _ring(eltern: Node, pos: Vector3, r: float, dicke: float, m: Material) -> MeshInstance3D:
+	var mi := MeshInstance3D.new()
+	var tm := TorusMesh.new()
+	tm.inner_radius = r - dicke
+	tm.outer_radius = r + dicke
+	tm.rings = 32
+	tm.ring_segments = 8
+	mi.mesh = tm
+	mi.material_override = m
+	mi.position = pos
+	eltern.add_child(mi)
+	return mi
 
 
-func _strich(p: PackedVector2Array, farbe: Color, w: float) -> void:
-	draw_polyline(p, _k(farbe), w, true)
+func _licht(eltern: Node, pos: Vector3, farbe: Color, energie: float, weite: float) -> OmniLight3D:
+	var l := OmniLight3D.new()
+	l.position = pos
+	l.light_color = farbe
+	l.light_energy = energie
+	l.omni_range = weite
+	eltern.add_child(l)
+	return l
 
 
-func _kreis(c: Vector2, r: float, farbe: Color, rand := 2.0) -> void:
-	draw_circle(c, r, _k(farbe))
-	if rand > 0.0:
-		draw_arc(c, r, 0, TAU, 32, _k(O), rand, true)
-
-
-func _ell(c: Vector2, rx: float, ry: float, n := 36) -> PackedVector2Array:
-	var p := PackedVector2Array()
-	for i in n:
-		var a := TAU * i / n
-		p.append(c + Vector2(cos(a) * rx, sin(a) * ry))
-	return p
-
-
-func _rect(x: float, y: float, w: float, h: float) -> PackedVector2Array:
-	return PackedVector2Array([Vector2(x, y), Vector2(x + w, y), Vector2(x + w, y + h), Vector2(x, y + h)])
-
-
-func _quad(a: Vector2, c: Vector2, b: Vector2, n := 14) -> PackedVector2Array:
-	var p := PackedVector2Array()
-	for i in n + 1:
-		var t := float(i) / n
-		p.append(a.lerp(c, t).lerp(c.lerp(b, t), t))
-	return p
-
-
-func _kubik(a: Vector2, c1: Vector2, c2: Vector2, b: Vector2, n := 20) -> PackedVector2Array:
-	var p := PackedVector2Array()
-	for i in n + 1:
-		p.append(a.bezier_interpolate(c1, c2, b, float(i) / n))
-	return p
-
-
-## Joins several point lists into one outline, dropping repeated corner points.
-func _pfad(teile: Array) -> PackedVector2Array:
-	var p := PackedVector2Array()
-	for t in teile:
-		for v in t:
-			if p.is_empty() or p[p.size() - 1].distance_to(v) > 0.01:
-				p.append(v)
-	if p.size() > 2 and p[0].distance_to(p[p.size() - 1]) < 0.01:
-		p.remove_at(p.size() - 1)
-	return p
+func _flamme(eltern: Node, pos: Vector3, groesse: float) -> void:
+	var f := Node3D.new()
+	f.position = pos
+	eltern.add_child(f)
+	_kugel(f, Vector3(0, 0.03 * groesse, 0), 0.03 * groesse, _leucht(GLUT, 5.0), Vector3(1, 2.2, 1))
+	_kugel(f, Vector3(0, 0.02 * groesse, 0), 0.016 * groesse, _leucht(Color("fff0b0"), 8.0), Vector3(1, 2.0, 1))
+	_flammen.append(f)
