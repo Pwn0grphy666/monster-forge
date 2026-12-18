@@ -51,7 +51,7 @@
         "tags": ["feuer", "heilig"], "vor": "Docht",
         "text": "Brennt seit der letzten Andacht. Wachs statt Gedanken." },
       { "id": "kieferspalt", "name": "Kieferspalt", "form": "kiefer",
-        "werte": { "wucht": 5, "panzer": 1, "hast": 1, "verderbnis": 1 },
+        "werte": { "wucht": 50, "panzer": 1, "hast": 1, "verderbnis": 1 },
         "tags": ["maul"], "vor": "Schlund",
         "text": "Wo ein Gesicht sein sollte, ist nur Appetit." }
     ],
